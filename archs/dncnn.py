@@ -64,9 +64,10 @@ class DnCNN(nn.Module):
                 init.constant_(m.weight, 1)
                 init.constant_(m.bias, 0)
 
-        # Ensure last CNN exists before modifying it
+        # DECISION: start the residual denoiser at the identity map by predicting
+        # zero residual noise; GES then learns only the correction it needs.
         if lastcnn is not None:
-            init.kaiming_normal_(lastcnn.weight, mode='fan_out', nonlinearity='relu')
+            init.constant_(lastcnn.weight, 0.0)
 
 
 

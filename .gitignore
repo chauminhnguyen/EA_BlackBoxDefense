@@ -4,3 +4,13 @@ certify*/
 only_denoiser/
 ZO_AE_DS_*/
 datasets/
+dataset/
+edm/
+tests/
+trained_models/
+ZIP/
+*pytest*
+AUDIT.md
+DECISIONS.md
+LLM_BRIEF.md
+METHOD_SPEC.md

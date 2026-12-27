@@ -1,0 +1,46 @@
+data:
+  root: dataset
+  image_size: 64
+  train_fraction: 0.70
+  calibration_fraction: 0.15
+  calibration_type: attacked
+  seed: 42
+classifier:
+  black_box_checkpoint: null
+  surrogate_checkpoint: null
+  # DECISION: preserve query pixels unless explicit clipping is configured.
+  clamp_queries: false
+attack:
+  # DECISION: attacks are untargeted and generated against the white-box surrogate.
+  methods: [fgsm, pgd, deepfool]
+  # DECISION: common normalized-pixel defaults authorized by the user.
+  epsilon: 0.03137254901960784
+  pgd_step_size: 0.00784313725490196
+  pgd_steps: 10
+  deepfool_max_iter: 50
+  deepfool_overshoot: 0.02
+ges:
+  P: 16
+  sigma: 0.05
+  alpha: 0.5
+  k: 1
+  beta: 1.0
+training:
+  batch_size: 16
+  epochs: 1
+  lr: 0.0001
+  attack_ratio: 0.5
+  recon_weight: 0.0
+zip:
+  # DECISION: follow bundled ZIP defaults: 20 DDPM samples, linear 1000-step schedule,
+  # eta=1, and the reference RePaint jump schedule (length 1, repeat 1).
+  timesteps: 20
+  diffusion_timesteps: 1000
+  eta: 1.0
+  scale: 2
+  travel_length: 1
+  travel_repeat: 1
+  beta_start: 0.0001
+  beta_end: 0.02
+conformal:
+  alpha: 0.1
