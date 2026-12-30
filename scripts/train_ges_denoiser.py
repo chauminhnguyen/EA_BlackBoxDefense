@@ -24,6 +24,18 @@ from src.denoiser import Denoiser
 from src.ges import GES
 
 
+def resolve_path(path: Path, *, must_exist: bool) -> Path:
+    """Resolve user paths from cwd first, then from the checked-out repository root."""
+    path = path.expanduser()
+    candidates = [path] if path.is_absolute() else [path, ROOT / path]
+    for candidate in candidates:
+        candidate = candidate.resolve()
+        if candidate.exists() or not must_exist:
+            return candidate
+    searched = ", ".join(str(candidate.resolve()) for candidate in candidates)
+    raise FileNotFoundError(f"Path not found: {path}. Checked: {searched}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", choices=("kidney", "chest"), default="kidney")
@@ -45,6 +57,10 @@ def main() -> int:
     args = parser.parse_args()
     if args.max_train_samples < 0 or args.max_eval_samples < 0 or args.batch_size < 1 or args.epochs < 1:
         parser.error("sample caps must be nonnegative; batch and epoch counts must be positive")
+    args.black_box_checkpoint = resolve_path(args.black_box_checkpoint, must_exist=True)
+    args.surrogate_checkpoint = resolve_path(args.surrogate_checkpoint, must_exist=True)
+    args.input_dir = resolve_path(args.input_dir, must_exist=True)
+    args.output = resolve_path(args.output, must_exist=False)
     if args.output.exists():
         raise FileExistsError(f"Refusing to overwrite denoiser output: {args.output}")
 
