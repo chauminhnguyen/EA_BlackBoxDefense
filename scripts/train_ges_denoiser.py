@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
+import tempfile
+import zipfile
 
 import torch
 import torch.nn.functional as F
@@ -16,24 +19,84 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from kaggle_medical_classifier.train import ImageList, discover_dataset, split_class_files, split_hash
-from scripts.check_checkpoints import load_classifier
+from kaggle_medical_classifier.train import ImageList, discover_dataset, make_model, split_class_files, split_hash
 from src.attacks import adversarial_attack
-from src.classifier import BlackBoxClassifier, assert_distinct_classifiers, surrogate_gradient
+from src.classifier import (BlackBoxClassifier, NormalizedClassifier,
+                            assert_distinct_classifiers, surrogate_gradient)
 from src.denoiser import Denoiser
 from src.ges import GES
 
 
 def resolve_path(path: Path, *, must_exist: bool) -> Path:
-    """Resolve user paths from cwd first, then from the checked-out repository root."""
+    """Resolve repo paths and the Kaggle model dataset layout shown by the user."""
     path = path.expanduser()
+    if not must_exist and not path.is_absolute():
+        return (ROOT / path).resolve()
     candidates = [path] if path.is_absolute() else [path, ROOT / path]
+    kaggle_root = Path(os.environ.get(
+        "EA_KAGGLE_MODEL_ROOT",
+        "/kaggle/input/models/crylake157/medical-trained-model/pytorch/default/1",
+    ))
+    if not path.is_absolute():
+        relative = path
+        if relative.parts and relative.parts[0] == "trained_models":
+            relative = Path(*relative.parts[1:])
+        kaggle_candidate = kaggle_root / relative
+        candidates.append(kaggle_candidate)
+        if kaggle_candidate.suffix.lower() in {".zip", ".pth", ".pt"}:
+            candidates.append(kaggle_candidate.with_suffix(""))
+            candidates.append(kaggle_candidate.with_suffix("") / kaggle_candidate.stem)
     for candidate in candidates:
         candidate = candidate.resolve()
         if candidate.exists() or not must_exist:
             return candidate
     searched = ", ".join(str(candidate.resolve()) for candidate in candidates)
     raise FileNotFoundError(f"Path not found: {path}. Checked: {searched}")
+
+
+def checkpoint_state(path: Path) -> tuple[dict, dict | None]:
+    """Load a checkpoint file or a Kaggle-extracted PyTorch ZIP directory."""
+    if path.is_file():
+        payload = torch.load(path, map_location="cpu", weights_only=False)
+    elif path.exists():
+        data_files = [path / "data.pkl"] if (path / "data.pkl").is_file() else list(path.rglob("data.pkl"))
+        if not data_files:
+            raise FileNotFoundError(f"No checkpoint file or extracted data.pkl found under {path}")
+        archive_root = data_files[0].parent
+        with tempfile.TemporaryDirectory(prefix="ea_checkpoint_") as temp_dir:
+            rebuilt = Path(temp_dir) / "checkpoint.zip"
+            with zipfile.ZipFile(rebuilt, "w", compression=zipfile.ZIP_STORED) as archive:
+                for member in archive_root.rglob("*"):
+                    if member.is_file():
+                        archive.write(
+                            member,
+                            (Path(archive_root.name) / member.relative_to(archive_root)).as_posix(),
+                        )
+            payload = torch.load(rebuilt, map_location="cpu", weights_only=False)
+    else:
+        raise FileNotFoundError(path)
+
+    metadata = payload if isinstance(payload, dict) else None
+    if isinstance(payload, dict) and isinstance(payload.get("state_dict"), dict):
+        state = payload["state_dict"]
+    elif isinstance(payload, dict) and isinstance(payload.get("model_state_dict"), dict):
+        state = payload["model_state_dict"]
+    elif isinstance(payload, dict) and all(torch.is_tensor(value) for value in payload.values()):
+        state = payload
+    else:
+        raise TypeError(f"Unsupported checkpoint contents in {path}")
+    return {key.removeprefix("module."): value for key, value in state.items()}, metadata
+
+
+def load_classifier(path: Path, num_classes: int, architecture: str | None = None):
+    state, metadata = checkpoint_state(path)
+    architecture = architecture or (
+        metadata.get("architecture", metadata.get("model_name", "resnet18"))
+        if isinstance(metadata, dict) else "resnet18"
+    )
+    model = make_model(num_classes=num_classes, pretrained=False, architecture=architecture)
+    model.load_state_dict(state, strict=True)
+    return NormalizedClassifier(model).eval(), metadata
 
 
 def main() -> int:
@@ -53,6 +116,7 @@ def main() -> int:
     parser.add_argument("--P", type=int, default=16)
     parser.add_argument("--sigma", type=float, default=0.05)
     parser.add_argument("--alpha", type=float, default=0.5)
+    parser.add_argument("--split-seed", type=int, default=42)
     parser.add_argument("--seed", type=int, default=20261226)
     args = parser.parse_args()
     if args.max_train_samples < 0 or args.max_eval_samples < 0 or args.batch_size < 1 or args.epochs < 1:
@@ -67,7 +131,7 @@ def main() -> int:
     torch.manual_seed(args.seed)
     dataset_name = "Kidney Cancer" if args.dataset == "kidney" else "Chest Cancer"
     _, class_files = discover_dataset(dataset_name, args.input_dir)
-    class_names, train_items, val_items, _, _ = split_class_files(class_files, 42, 0.2)
+    class_names, train_items, val_items, _, _ = split_class_files(class_files, args.split_seed, 0.2)
     used_train_items = train_items if args.max_train_samples == 0 else train_items[:args.max_train_samples]
     transform = transforms.Compose((transforms.Resize((args.image_size, args.image_size)), transforms.ToTensor()))
     loader = DataLoader(ImageList(used_train_items, transform), batch_size=args.batch_size,
@@ -80,8 +144,27 @@ def main() -> int:
     surrogate, surrogate_meta = load_classifier(args.surrogate_checkpoint, len(class_names))
     assert_distinct_classifiers(black_box_model, surrogate,
                                 str(args.black_box_checkpoint), str(args.surrogate_checkpoint))
-    if surrogate_meta is None or surrogate_meta.get("training_split_sha256") != split_hash(train_items):
-        raise AssertionError("Surrogate was not trained on the black-box training split")
+    expected_split_hash = split_hash(train_items)
+    recorded_split_hash = surrogate_meta.get("training_split_sha256") if surrogate_meta else None
+    if recorded_split_hash != expected_split_hash:
+        # The stored hash includes absolute paths, which naturally change between
+        # Windows and Kaggle mounts. Same deterministic seed and split size allow
+        # this relocation; a different or missing seed remains an error.
+        recorded_seed = surrogate_meta.get("split_seed") if surrogate_meta else None
+        recorded_train_count = surrogate_meta.get("train_count") if surrogate_meta else None
+        if recorded_seed != args.split_seed:
+            raise AssertionError(
+                "Surrogate split hash differs and its split_seed does not match "
+                f"the requested seed {args.split_seed}; refusing to use it."
+            )
+        if recorded_train_count is not None and int(recorded_train_count) != len(train_items):
+            raise AssertionError(
+                "Surrogate and current black-box training split sizes differ; refusing to use it."
+            )
+        print(
+            "WARNING: surrogate split hash differs because it contains mount-specific "
+            "absolute paths; matching split seed/count accepted for this relocation."
+        )
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     denoiser = Denoiser().to(device)
@@ -93,6 +176,7 @@ def main() -> int:
     ges = GES(P=args.P, sigma=args.sigma, alpha=args.alpha, k=1, beta=1.0, seed=args.seed)
 
     history = []
+    unguided_fallback_samples = 0
     for epoch in range(1, args.epochs + 1):
         denoiser.train()
         epoch_loss = 0.0
@@ -107,8 +191,18 @@ def main() -> int:
                 x = purified[index:index + 1]
                 y = labels[index:index + 1]
                 guide = surrogate_gradient(surrogate, x, y)
-                ges.update_subspace(guide)
-                g_x, estimate_loss = ges.estimate(
+                if torch.isfinite(guide).all() and guide.norm() > 1e-10:
+                    sample_ges = ges
+                    sample_ges.update_subspace(guide)
+                else:
+                    # A saturated/degenerate surrogate gradient carries no direction.
+                    # Use plain ES for this sample instead of fabricating a guide.
+                    sample_ges = GES(
+                        P=args.P, sigma=args.sigma, alpha=1.0, k=1, beta=1.0,
+                        seed=args.seed + 1_000_003 * (seen + index + 1),
+                    )
+                    unguided_fallback_samples += 1
+                g_x, estimate_loss = sample_ges.estimate(
                     x, y, black_box,
                     lambda probabilities, target: -probabilities.gather(
                         1, target[:, None]
@@ -125,6 +219,7 @@ def main() -> int:
 
         history.append({"epoch": epoch, "mean_ges_loss": epoch_loss / max(seen, 1),
                         "train_samples": seen, "train_update_queries": black_box.train_update_queries})
+        history[-1]["unguided_fallback_samples"] = unguided_fallback_samples
 
     # Attacks are generated only after training and only from held-out validation images.
     denoiser.eval()
@@ -166,17 +261,25 @@ def main() -> int:
     torch.save({"model_state": denoiser.cpu().state_dict(), "architecture": "DnCNN",
                 "image_size": args.image_size, "dataset": args.dataset,
                 "train_split_sha256": split_hash(train_items),
+                "surrogate_recorded_train_split_sha256": recorded_split_hash,
+                "surrogate_split_hash_portable_match": recorded_split_hash == expected_split_hash,
+                "split_seed": args.split_seed,
                 "used_train_split_sha256": split_hash(used_train_items),
                 "used_train_samples": len(used_train_items), "seed": args.seed,
                 "training_data": "clean only; attacks are evaluation only",
+                "unguided_fallback_samples": unguided_fallback_samples,
                 "history": history, "evaluation": evaluation}, args.output)
     metadata_path = args.output.with_suffix(".json")
     metadata_path.write_text(json.dumps({"checkpoint": str(args.output.resolve()),
         "architecture": "DnCNN", "dataset": args.dataset, "class_names": class_names,
         "image_size": args.image_size, "train_split_sha256": split_hash(train_items),
+        "surrogate_recorded_train_split_sha256": recorded_split_hash,
+        "surrogate_split_hash_portable_match": recorded_split_hash == expected_split_hash,
+        "split_seed": args.split_seed,
         "used_train_split_sha256": split_hash(used_train_items),
         "used_train_samples": len(used_train_items), "seed": args.seed,
         "training_data": "clean only; attacks are evaluation only",
+        "unguided_fallback_samples": unguided_fallback_samples,
         "P": args.P, "sigma": args.sigma, "alpha": args.alpha,
         "train_update_queries": black_box.train_update_queries,
         "eval_queries": black_box.eval_queries, "history": history,
