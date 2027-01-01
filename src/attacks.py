@@ -90,39 +90,44 @@ def adversarial_attack(
 
         # DECISION: drop already-flipped samples each iteration. This preserves the
         # per-image DeepFool update while avoiding repeated gradients for successes.
-        candidate = attacked[active_indices].detach().requires_grad_(True)
-        logits = surrogate(candidate)
-        original_active = original_classes[active_indices]
-        rows = torch.arange(active_indices.numel(), device=x.device)
-        reference_scores = logits[rows, original_active]
-        (reference_gradient,) = torch.autograd.grad(reference_scores.sum(), candidate, retain_graph=True)
-        best_distance = torch.full((active_indices.numel(),), float("inf"), dtype=x.dtype, device=x.device)
-        best_direction = torch.zeros_like(candidate)
-        for class_index in range(logits.shape[1]):
-            different = original_active != class_index
-            if not different.any():
-                continue
-            (class_gradient,) = torch.autograd.grad(
-                logits[different, class_index].sum(), candidate, retain_graph=True
+        with torch.enable_grad():
+            candidate = attacked[active_indices].detach().requires_grad_(True)
+            logits = surrogate(candidate)
+            original_active = original_classes[active_indices]
+            rows = torch.arange(active_indices.numel(), device=x.device)
+            reference_scores = logits[rows, original_active]
+            (reference_gradient,) = torch.autograd.grad(
+                reference_scores.sum(), candidate, retain_graph=True
             )
-            direction = class_gradient - reference_gradient
-            norm_squared = direction.flatten(1).square().sum(dim=1)
-            valid = different & (norm_squared > 1e-20)
-            distance = (logits[:, class_index] - reference_scores).abs() / norm_squared.clamp_min(1e-20).sqrt()
-            better = valid & (distance < best_distance)
-            if better.any():
-                best_distance[better] = distance[better]
-                best_direction[better] = direction[better] / norm_squared[better].view(
-                    -1, *([1] * (x.ndim - 1))
+            best_distance = torch.full(
+                (active_indices.numel(),), float("inf"), dtype=x.dtype, device=x.device
+            )
+            best_direction = torch.zeros_like(candidate)
+            for class_index in range(logits.shape[1]):
+                different = original_active != class_index
+                if not different.any():
+                    continue
+                (class_gradient,) = torch.autograd.grad(
+                    logits[different, class_index].sum(), candidate, retain_graph=True
                 )
-        movable = torch.isfinite(best_distance)
-        if not movable.any():
-            break
-        scale = ((1.0 + overshoot) * best_distance).view(-1, *([1] * (x.ndim - 1)))
-        updated = candidate.detach()
-        updated[movable] = (
-            candidate.detach()[movable] + scale[movable] * best_direction[movable]
-        ).clamp(0.0, 1.0)
+                direction = class_gradient - reference_gradient
+                norm_squared = direction.flatten(1).square().sum(dim=1)
+                valid = different & (norm_squared > 1e-20)
+                distance = (logits[:, class_index] - reference_scores).abs() / norm_squared.clamp_min(1e-20).sqrt()
+                better = valid & (distance < best_distance)
+                if better.any():
+                    best_distance[better] = distance[better]
+                    best_direction[better] = direction[better] / norm_squared[better].view(
+                        -1, *([1] * (x.ndim - 1))
+                    )
+            movable = torch.isfinite(best_distance)
+            if not movable.any():
+                break
+            scale = ((1.0 + overshoot) * best_distance).view(-1, *([1] * (x.ndim - 1)))
+            updated = candidate.detach()
+            updated[movable] = (
+                candidate.detach()[movable] + scale[movable] * best_direction[movable]
+            ).clamp(0.0, 1.0)
         attacked[active_indices] = updated
     return attacked.detach()
 
