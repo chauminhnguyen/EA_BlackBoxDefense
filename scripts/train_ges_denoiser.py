@@ -116,8 +116,14 @@ def main() -> int:
     parser.add_argument("--P", type=int, default=16)
     parser.add_argument("--sigma", type=float, default=0.05)
     parser.add_argument("--alpha", type=float, default=0.5)
+    parser.add_argument("--eval-attacks", nargs="+",
+                        choices=("fgsm", "pgd", "deepfool"),
+                        default=("fgsm", "pgd", "deepfool"),
+                        help="Attacks to run on held-out validation data after training")
     parser.add_argument("--split-seed", type=int, default=42)
     parser.add_argument("--seed", type=int, default=20261226)
+    parser.add_argument("--gpu-ids", type=str, default=None,
+                        help="Comma-separated CUDA device IDs; default uses all visible GPUs")
     args = parser.parse_args()
     if args.max_train_samples < 0 or args.max_eval_samples < 0 or args.batch_size < 1 or args.epochs < 1:
         parser.error("sample caps must be nonnegative; batch and epoch counts must be positive")
@@ -166,10 +172,39 @@ def main() -> int:
             "absolute paths; matching split seed/count accepted for this relocation."
         )
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if torch.cuda.is_available():
+        available_gpus = torch.cuda.device_count()
+        gpu_ids = (
+            list(range(available_gpus))
+            if args.gpu_ids is None
+            else [int(value.strip()) for value in args.gpu_ids.split(",") if value.strip()]
+        )
+        if not gpu_ids or any(gpu_id < 0 or gpu_id >= available_gpus for gpu_id in gpu_ids):
+            parser.error(f"--gpu-ids must refer to visible CUDA devices 0..{available_gpus - 1}")
+        device = torch.device(f"cuda:{gpu_ids[0]}")
+        torch.cuda.set_device(device)
+        print(f"Training devices: {', '.join(f'cuda:{gpu_id}' for gpu_id in gpu_ids)}")
+    else:
+        if args.gpu_ids is not None:
+            parser.error("--gpu-ids was set but CUDA is unavailable")
+        gpu_ids = []
+        device = torch.device("cpu")
+        print("Training device: cpu")
+
     denoiser = Denoiser().to(device)
-    black_box = BlackBoxClassifier(black_box_model.to(device))
-    surrogate = surrogate.to(device).eval()
+    black_box_model = black_box_model.to(device)
+    surrogate = surrogate.to(device)
+    if len(gpu_ids) > 1:
+        denoiser = torch.nn.DataParallel(denoiser, device_ids=gpu_ids, output_device=gpu_ids[0])
+        black_box_model = torch.nn.DataParallel(
+            black_box_model, device_ids=gpu_ids, output_device=gpu_ids[0]
+        )
+        # surrogate_gradient uses autograd.grad w.r.t. a single input. Keep this
+        # frozen model on the primary GPU; DataParallel replica broadcasts can
+        # fail in that input-gradient path (and batch size is one per GES guide).
+        print("Surrogate input-gradient model stays on the primary GPU.")
+    black_box = BlackBoxClassifier(black_box_model)
+    surrogate = surrogate.eval()
     for parameter in surrogate.parameters():
         parameter.requires_grad_(False)
     optimizer = torch.optim.AdamW(denoiser.parameters(), lr=1e-4)
@@ -225,7 +260,7 @@ def main() -> int:
     denoiser.eval()
     eval_totals = {"clean_correct": 0, "defended_clean_correct": 0, "count": 0}
     attack_totals = {name: {"raw_success": 0, "defended_success": 0, "clean_correct": 0}
-                     for name in ("fgsm", "pgd", "deepfool")}
+                     for name in args.eval_attacks}
     with torch.no_grad():
         for clean, labels in eval_loader:
             clean, labels = clean.to(device), labels.to(device)
