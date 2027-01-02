@@ -99,6 +99,42 @@ def load_classifier(path: Path, num_classes: int, architecture: str | None = Non
     return NormalizedClassifier(model).eval(), metadata
 
 
+def evaluate_denoiser(denoiser, eval_loader, surrogate, black_box, device, attack_names):
+    denoiser.eval()
+    eval_totals = {"clean_correct": 0, "defended_clean_correct": 0, "count": 0}
+    attack_totals = {name: {"raw_success": 0, "defended_success": 0, "clean_correct": 0}
+                     for name in attack_names}
+    with torch.no_grad():
+        for clean, labels in eval_loader:
+            clean, labels = clean.to(device), labels.to(device)
+            raw = black_box.query(clean, purpose="eval").argmax(1)
+            defended = black_box.query(denoiser(clean), purpose="eval").argmax(1)
+            clean_correct = raw == labels
+            eval_totals["clean_correct"] += int(clean_correct.sum().item())
+            eval_totals["defended_clean_correct"] += int((defended == labels).sum().item())
+            eval_totals["count"] += labels.numel()
+            for name, totals in attack_totals.items():
+                attacked = adversarial_attack(clean, labels, surrogate, name)
+                raw_attack = black_box.query(attacked, purpose="eval").argmax(1)
+                defended_attack = black_box.query(denoiser(attacked), purpose="eval").argmax(1)
+                totals["raw_success"] += int(((raw_attack != labels) & clean_correct).sum().item())
+                totals["defended_success"] += int(((defended_attack != labels) & clean_correct).sum().item())
+                totals["clean_correct"] += int(clean_correct.sum().item())
+    n_eval = max(eval_totals["count"], 1)
+    return {
+        "validation_samples": eval_totals["count"],
+        "clean_accuracy": eval_totals["clean_correct"] / n_eval,
+        "denoised_clean_accuracy": eval_totals["defended_clean_correct"] / n_eval,
+        "attack_success_rate": {
+            name: {"without_defense": row["raw_success"] / max(row["clean_correct"], 1),
+                   "with_defense": row["defended_success"] / max(row["clean_correct"], 1),
+                   "clean_correct_denominator": row["clean_correct"]}
+            for name, row in attack_totals.items()
+        },
+        "eval_queries": black_box.eval_queries,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", choices=("kidney", "chest"), default="kidney")
@@ -112,10 +148,14 @@ def main() -> int:
     parser.add_argument("--max-eval-samples", type=int, default=512,
                         help="0 uses the full held-out validation split")
     parser.add_argument("--batch-size", type=int, default=8)
-    parser.add_argument("--epochs", type=int, default=10)
-    parser.add_argument("--P", type=int, default=16)
-    parser.add_argument("--sigma", type=float, default=0.05)
-    parser.add_argument("--alpha", type=float, default=0.5)
+    parser.add_argument("--epochs", type=int, default=20,
+                        help="Total target epoch, including epochs already present in --resume")
+    parser.add_argument("--eval-every", type=int, default=5)
+    parser.add_argument("--resume", type=Path, default=None,
+                        help="Optional saved DnCNN checkpoint to continue from")
+    parser.add_argument("--P", type=int, default=None)
+    parser.add_argument("--sigma", type=float, default=None)
+    parser.add_argument("--alpha", type=float, default=None)
     parser.add_argument("--eval-attacks", nargs="+",
                         choices=("fgsm", "pgd", "deepfool"),
                         default=("fgsm", "pgd", "deepfool"),
@@ -125,11 +165,21 @@ def main() -> int:
     parser.add_argument("--gpu-ids", type=str, default=None,
                         help="Comma-separated CUDA device IDs; default uses all visible GPUs")
     args = parser.parse_args()
-    if args.max_train_samples < 0 or args.max_eval_samples < 0 or args.batch_size < 1 or args.epochs < 1:
+    if (args.max_train_samples < 0 or args.max_eval_samples < 0 or args.batch_size < 1
+            or args.epochs < 1 or args.eval_every < 1):
         parser.error("sample caps must be nonnegative; batch and epoch counts must be positive")
     args.black_box_checkpoint = resolve_path(args.black_box_checkpoint, must_exist=True)
     args.surrogate_checkpoint = resolve_path(args.surrogate_checkpoint, must_exist=True)
     args.input_dir = resolve_path(args.input_dir, must_exist=True)
+    resume_metadata = {}
+    if args.resume is not None:
+        args.resume = resolve_path(args.resume, must_exist=True)
+        resume_sidecar = args.resume.with_suffix(".json")
+        if resume_sidecar.is_file():
+            resume_metadata = json.loads(resume_sidecar.read_text(encoding="utf-8"))
+    args.P = args.P if args.P is not None else int(resume_metadata.get("P", 16))
+    args.sigma = args.sigma if args.sigma is not None else float(resume_metadata.get("sigma", 0.05))
+    args.alpha = args.alpha if args.alpha is not None else float(resume_metadata.get("alpha", 0.5))
     args.output = resolve_path(args.output, must_exist=False)
     if args.output.exists():
         raise FileExistsError(f"Refusing to overwrite denoiser output: {args.output}")
@@ -192,6 +242,15 @@ def main() -> int:
         print("Training device: cpu")
 
     denoiser = Denoiser().to(device)
+    resume_payload = None
+    if args.resume is not None:
+        resume_payload = torch.load(args.resume, map_location="cpu", weights_only=False)
+        resume_state = resume_payload.get("model_state", resume_payload.get("state_dict"))
+        if not isinstance(resume_state, dict):
+            raise ValueError(f"Resume checkpoint has no model_state: {args.resume}")
+        resume_state = {key.removeprefix("module."): value for key, value in resume_state.items()}
+        denoiser.load_state_dict(resume_state, strict=True)
+        print(f"Resuming DnCNN weights from {args.resume}")
     black_box_model = black_box_model.to(device)
     surrogate = surrogate.to(device)
     if len(gpu_ids) > 1:
@@ -208,11 +267,26 @@ def main() -> int:
     for parameter in surrogate.parameters():
         parameter.requires_grad_(False)
     optimizer = torch.optim.AdamW(denoiser.parameters(), lr=1e-4)
+    if resume_payload is not None and isinstance(resume_payload.get("optimizer_state"), dict):
+        optimizer.load_state_dict(resume_payload["optimizer_state"])
+    elif resume_payload is not None:
+        print("Resume checkpoint has no optimizer state; starting AdamW state fresh.")
     ges = GES(P=args.P, sigma=args.sigma, alpha=args.alpha, k=1, beta=1.0, seed=args.seed)
 
-    history = []
-    unguided_fallback_samples = 0
-    for epoch in range(1, args.epochs + 1):
+    history = list(resume_payload.get("history", [])) if resume_payload is not None else []
+    evaluation_history = list(resume_metadata.get("evaluation_history", []))
+    if not evaluation_history and isinstance(resume_metadata.get("evaluation"), dict):
+        evaluation_history.append({"epoch": len(history), "metrics": resume_metadata["evaluation"]})
+    unguided_fallback_samples = int(
+        resume_payload.get("unguided_fallback_samples", 0)
+    ) if resume_payload is not None else 0
+    prior_train_update_queries = int(
+        resume_metadata.get("train_update_queries", 0)
+    ) if resume_payload is not None else 0
+    start_epoch = len(history)
+    if start_epoch >= args.epochs:
+        raise ValueError(f"Checkpoint already has {start_epoch} epochs; target is {args.epochs}")
+    for epoch in range(start_epoch + 1, args.epochs + 1):
         denoiser.train()
         epoch_loss = 0.0
         seen = 0
@@ -253,44 +327,20 @@ def main() -> int:
             seen += len(losses)
 
         history.append({"epoch": epoch, "mean_ges_loss": epoch_loss / max(seen, 1),
-                        "train_samples": seen, "train_update_queries": black_box.train_update_queries})
+                        "train_samples": seen,
+                        "train_update_queries": prior_train_update_queries + black_box.train_update_queries})
         history[-1]["unguided_fallback_samples"] = unguided_fallback_samples
 
-    # Attacks are generated only after training and only from held-out validation images.
-    denoiser.eval()
-    eval_totals = {"clean_correct": 0, "defended_clean_correct": 0, "count": 0}
-    attack_totals = {name: {"raw_success": 0, "defended_success": 0, "clean_correct": 0}
-                     for name in args.eval_attacks}
-    with torch.no_grad():
-        for clean, labels in eval_loader:
-            clean, labels = clean.to(device), labels.to(device)
-            raw = black_box.query(clean, purpose="eval").argmax(1)
-            defended = black_box.query(denoiser(clean), purpose="eval").argmax(1)
-            clean_correct = raw == labels
-            eval_totals["clean_correct"] += int(clean_correct.sum().item())
-            eval_totals["defended_clean_correct"] += int((defended == labels).sum().item())
-            eval_totals["count"] += labels.numel()
-            for name, totals in attack_totals.items():
-                attacked = adversarial_attack(clean, labels, surrogate, name)
-                raw_attack = black_box.query(attacked, purpose="eval").argmax(1)
-                defended_attack = black_box.query(denoiser(attacked), purpose="eval").argmax(1)
-                totals["raw_success"] += int(((raw_attack != labels) & clean_correct).sum().item())
-                totals["defended_success"] += int(((defended_attack != labels) & clean_correct).sum().item())
-                totals["clean_correct"] += int(clean_correct.sum().item())
+        if epoch % args.eval_every == 0 or epoch == args.epochs:
+            evaluation_history.append({
+                "epoch": epoch,
+                "metrics": evaluate_denoiser(
+                    denoiser, eval_loader, surrogate, black_box, device, args.eval_attacks
+                ),
+            })
 
-    n_eval = max(eval_totals["count"], 1)
-    evaluation = {
-        "validation_samples": eval_totals["count"],
-        "clean_accuracy": eval_totals["clean_correct"] / n_eval,
-        "denoised_clean_accuracy": eval_totals["defended_clean_correct"] / n_eval,
-        "attack_success_rate": {
-            name: {"without_defense": row["raw_success"] / max(row["clean_correct"], 1),
-                   "with_defense": row["defended_success"] / max(row["clean_correct"], 1),
-                   "clean_correct_denominator": row["clean_correct"]}
-            for name, row in attack_totals.items()
-        },
-        "eval_queries": black_box.eval_queries,
-    }
+    evaluation = evaluation_history[-1]["metrics"] if evaluation_history else {}
+    total_update_queries = prior_train_update_queries + black_box.train_update_queries
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     torch.save({"model_state": denoiser.cpu().state_dict(), "architecture": "DnCNN",
@@ -303,7 +353,9 @@ def main() -> int:
                 "used_train_samples": len(used_train_items), "seed": args.seed,
                 "training_data": "clean only; attacks are evaluation only",
                 "unguided_fallback_samples": unguided_fallback_samples,
-                "history": history, "evaluation": evaluation}, args.output)
+                "train_update_queries": total_update_queries,
+                "optimizer_state": optimizer.state_dict(),
+                "history": history, "evaluation_history": evaluation_history}, args.output)
     metadata_path = args.output.with_suffix(".json")
     metadata_path.write_text(json.dumps({"checkpoint": str(args.output.resolve()),
         "architecture": "DnCNN", "dataset": args.dataset, "class_names": class_names,
@@ -317,10 +369,12 @@ def main() -> int:
         "unguided_fallback_samples": unguided_fallback_samples,
         "P": args.P, "sigma": args.sigma, "alpha": args.alpha,
         "train_update_queries": black_box.train_update_queries,
+        "total_train_update_queries": total_update_queries,
         "eval_queries": black_box.eval_queries, "history": history,
-        "evaluation": evaluation}, indent=2), encoding="utf-8")
+        "evaluation_history": evaluation_history, "evaluation": evaluation}, indent=2), encoding="utf-8")
     print(json.dumps({"checkpoint": str(args.output.resolve()), "metadata": str(metadata_path.resolve()),
-                      "history": history, "black_box_update_queries": black_box.train_update_queries}, indent=2))
+                      "history": history, "evaluation_history": evaluation_history,
+                      "total_black_box_update_queries": total_update_queries}, indent=2))
     return 0
 
 
