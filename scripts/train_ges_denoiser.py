@@ -183,6 +183,7 @@ def main() -> int:
     args.output = resolve_path(args.output, must_exist=False)
     if args.output.exists():
         raise FileExistsError(f"Refusing to overwrite denoiser output: {args.output}")
+    args.output.parent.mkdir(parents=True, exist_ok=True)
 
     torch.manual_seed(args.seed)
     dataset_name = "Kidney Cancer" if args.dataset == "kidney" else "Chest Cancer"
@@ -330,48 +331,70 @@ def main() -> int:
                         "train_samples": seen,
                         "train_update_queries": prior_train_update_queries + black_box.train_update_queries})
         history[-1]["unguided_fallback_samples"] = unguided_fallback_samples
+        print(
+            f"Epoch {epoch}/{args.epochs}: mean_ges_loss={history[-1]['mean_ges_loss']:.6f}; "
+            f"fallback_samples_total={unguided_fallback_samples}; "
+            f"update_queries_total={prior_train_update_queries + black_box.train_update_queries}",
+            flush=True,
+        )
 
         if epoch % args.eval_every == 0 or epoch == args.epochs:
-            evaluation_history.append({
+            evaluation_row = {
                 "epoch": epoch,
                 "metrics": evaluate_denoiser(
                     denoiser, eval_loader, surrogate, black_box, device, args.eval_attacks
                 ),
-            })
+            }
+            evaluation_history.append(evaluation_row)
+            print(f"Validation at epoch {epoch}: {json.dumps(evaluation_row['metrics'])}", flush=True)
+            checkpoint_path = (
+                args.output if epoch == args.epochs else
+                args.output.with_name(f"{args.output.stem}_epoch_{epoch:02d}{args.output.suffix}")
+            )
+            if checkpoint_path.exists():
+                raise FileExistsError(f"Refusing to overwrite checkpoint: {checkpoint_path}")
+            total_at_checkpoint = prior_train_update_queries + black_box.train_update_queries
+            payload = {
+                "model_state": {key: value.detach().cpu() for key, value in denoiser.state_dict().items()},
+                "architecture": "DnCNN", "image_size": args.image_size, "dataset": args.dataset,
+                "train_split_sha256": split_hash(train_items),
+                "used_train_split_sha256": split_hash(used_train_items),
+                "surrogate_recorded_train_split_sha256": recorded_split_hash,
+                "surrogate_split_hash_portable_match": recorded_split_hash == expected_split_hash,
+                "split_seed": args.split_seed, "used_train_samples": len(used_train_items),
+                "seed": args.seed, "training_data": "clean only; attacks are evaluation only",
+                "unguided_fallback_samples": unguided_fallback_samples,
+                "train_update_queries": total_at_checkpoint,
+                "optimizer_state": optimizer.state_dict(), "history": history,
+                "evaluation_history": evaluation_history,
+                "ges_config": {"P": args.P, "sigma": args.sigma, "alpha": args.alpha},
+            }
+            torch.save(payload, checkpoint_path)
+            checkpoint_metadata = {
+                "checkpoint": str(checkpoint_path.resolve()),
+                "architecture": "DnCNN", "dataset": args.dataset, "class_names": class_names,
+                "image_size": args.image_size, "train_split_sha256": split_hash(train_items),
+                "used_train_split_sha256": split_hash(used_train_items),
+                "surrogate_recorded_train_split_sha256": recorded_split_hash,
+                "surrogate_split_hash_portable_match": recorded_split_hash == expected_split_hash,
+                "split_seed": args.split_seed, "used_train_samples": len(used_train_items),
+                "seed": args.seed, "training_data": "clean only; attacks are evaluation only",
+                "unguided_fallback_samples": unguided_fallback_samples,
+                "P": args.P, "sigma": args.sigma, "alpha": args.alpha,
+                "train_update_queries": total_at_checkpoint,
+                "eval_queries": black_box.eval_queries,
+                "history": history, "evaluation_history": evaluation_history,
+                "evaluation": evaluation_row["metrics"],
+            }
+            checkpoint_path.with_suffix(".json").write_text(
+                json.dumps(checkpoint_metadata, indent=2), encoding="utf-8"
+            )
+            print(f"Saved checkpoint: {checkpoint_path}", flush=True)
 
     evaluation = evaluation_history[-1]["metrics"] if evaluation_history else {}
     total_update_queries = prior_train_update_queries + black_box.train_update_queries
-
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    torch.save({"model_state": denoiser.cpu().state_dict(), "architecture": "DnCNN",
-                "image_size": args.image_size, "dataset": args.dataset,
-                "train_split_sha256": split_hash(train_items),
-                "surrogate_recorded_train_split_sha256": recorded_split_hash,
-                "surrogate_split_hash_portable_match": recorded_split_hash == expected_split_hash,
-                "split_seed": args.split_seed,
-                "used_train_split_sha256": split_hash(used_train_items),
-                "used_train_samples": len(used_train_items), "seed": args.seed,
-                "training_data": "clean only; attacks are evaluation only",
-                "unguided_fallback_samples": unguided_fallback_samples,
-                "train_update_queries": total_update_queries,
-                "optimizer_state": optimizer.state_dict(),
-                "history": history, "evaluation_history": evaluation_history}, args.output)
     metadata_path = args.output.with_suffix(".json")
-    metadata_path.write_text(json.dumps({"checkpoint": str(args.output.resolve()),
-        "architecture": "DnCNN", "dataset": args.dataset, "class_names": class_names,
-        "image_size": args.image_size, "train_split_sha256": split_hash(train_items),
-        "surrogate_recorded_train_split_sha256": recorded_split_hash,
-        "surrogate_split_hash_portable_match": recorded_split_hash == expected_split_hash,
-        "split_seed": args.split_seed,
-        "used_train_split_sha256": split_hash(used_train_items),
-        "used_train_samples": len(used_train_items), "seed": args.seed,
-        "training_data": "clean only; attacks are evaluation only",
-        "unguided_fallback_samples": unguided_fallback_samples,
-        "P": args.P, "sigma": args.sigma, "alpha": args.alpha,
-        "train_update_queries": black_box.train_update_queries,
-        "total_train_update_queries": total_update_queries,
-        "eval_queries": black_box.eval_queries, "history": history,
-        "evaluation_history": evaluation_history, "evaluation": evaluation}, indent=2), encoding="utf-8")
+
     print(json.dumps({"checkpoint": str(args.output.resolve()), "metadata": str(metadata_path.resolve()),
                       "history": history, "evaluation_history": evaluation_history,
                       "total_black_box_update_queries": total_update_queries}, indent=2))
